@@ -1,0 +1,111 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: secure-api
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/audit: restricted
+    name: secure-api
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  annotations:
+    checkov.io/skip1: CKV_K8S_35=Secrets arrive as env vars from External Secrets for now; migrate to mounted files
+  name: secure-api
+  namespace: secure-api
+  labels: { app: secure-api }
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: secure-api }
+  template:
+    metadata:
+      labels: { app: secure-api }
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: api
+          image: REPLACE_ME_ECR_URI@sha256:REPLACE_ME_DIGEST
+          ports:
+            - name: http
+              containerPort: 8000
+          env:
+            - { name: METRICS_BACKEND, value: both }
+            - { name: ENVIRONMENT, value: staging }
+            - name: JWT_SECRET
+              valueFrom: { secretKeyRef: { name: secure-api, key: jwt-secret } }
+            - { name: DB_HOST, valueFrom: { secretKeyRef: { name: secure-api, key: db-host } } }
+            - name: DB_PASSWORD
+              valueFrom: { secretKeyRef: { name: secure-api, key: db-password } }
+          readinessProbe:
+            httpGet: { path: /ready, port: http }
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 20
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { cpu: 500m, memory: 256Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: secure-api
+  namespace: secure-api
+  labels: { app: secure-api }
+spec:
+  selector: { app: secure-api }
+  ports:
+    - { name: http, port: 80, targetPort: http }
+---
+# Requires the Prometheus Operator (e.g. kube-prometheus-stack).
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: secure-api
+  namespace: secure-api
+  labels: { release: kube-prometheus-stack }
+spec:
+  selector:
+    matchLabels: { app: secure-api }
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: 15s
+---
+# Default-deny, then allow only what the app needs.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: secure-api
+  namespace: secure-api
+spec:
+  podSelector:
+    matchLabels: { app: secure-api }
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector: { matchLabels: { name: monitoring } }   # Prometheus scrapes /metrics
+        - namespaceSelector: { matchLabels: { name: ingress-nginx } } # public traffic via ingress
+      ports:
+        - { port: 8000, protocol: TCP }
+  egress:
+    - to:
+        - namespaceSelector: {}
+          podSelector: { matchLabels: { k8s-app: kube-dns } }
+      ports:
+        - { port: 53, protocol: UDP }
+        - { port: 53, protocol: TCP }
+    - to:
+        - ipBlock: { cidr: 10.0.0.0/16 }   # REPLACE: VPC CIDR containing the database
+      ports:
+        - { port: 5432, protocol: TCP }

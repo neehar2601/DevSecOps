@@ -1,0 +1,34 @@
+groups:
+  - name: secure-api
+    rules:
+      - alert: HighErrorRate
+        expr: |
+          sum(rate(http_requests_total{status=~"5.."}[5m]))
+            / sum(rate(http_requests_total[5m])) > 0.05
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "5xx error rate above 5% for 5 minutes"
+
+      - alert: HighLatencyP95
+        expr: |
+          histogram_quantile(0.95,
+            sum by (le) (rate(http_request_duration_seconds_bucket[5m]))) > 0.5
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "p95 latency above 500ms for 10 minutes"
+
+      - alert: LoginBruteForceSuspected
+        expr: sum(rate(auth_login_attempts_total{result="bad_credentials"}[5m])) > 1
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "Sustained failed logins (more than 1/s) - possible credential stuffing"
+
+      - alert: TargetDown
+        expr: up{job="secure-api"} == 0
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "secure-api is not being scraped"

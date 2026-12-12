@@ -1,0 +1,131 @@
+name: Build, scan, sign, push
+
+# Reusable workflow, called from ci.yml after all gates pass.
+# Order matters: build -> scan -> (only if clean) push -> sign -> attest -> verify.
+
+on:
+  workflow_call:
+    inputs:
+      push:
+        description: Push to ECR and sign (false = build and scan only, e.g. PRs)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      security-events: write
+    env:
+      LOCAL_IMAGE: secure-api:ci
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      # 1. Build locally, nothing leaves the runner yet.
+      - name: Build image (not pushed)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          load: true
+          push: false
+          tags: ${{ env.LOCAL_IMAGE }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # 2. Gate: fail on fixable HIGH/CRITICAL in the image (OS + Python packages).
+      #    Accepted risks go in .trivyignore with a reason and an expiry date.
+      - name: Trivy image scan (gate)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ env.LOCAL_IMAGE }}
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+          format: sarif
+          output: trivy-image.sarif
+      - uses: github/codeql-action/upload-sarif@v3
+        if: always() && hashFiles('trivy-image.sarif') != ''
+        with:
+          sarif_file: trivy-image.sarif
+          category: trivy-image
+
+      # 3. Software bill of materials.
+      - name: Generate SBOM (SPDX)
+        uses: anchore/sbom-action@v0
+        with:
+          image: ${{ env.LOCAL_IMAGE }}
+          format: spdx-json
+          output-file: sbom.spdx.json
+          upload-artifact: true
+          artifact-name: sbom.spdx.json
+
+      # ---- Everything below runs only on main, after the scan passed ----
+      - name: Configure AWS credentials (OIDC, no static keys)
+        if: inputs.push
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: gha-${{ github.run_id }}
+
+      - name: Login to ECR
+        if: inputs.push
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Compute image name and tag
+        if: inputs.push
+        id: meta
+        run: |
+          echo "image=${{ steps.ecr.outputs.registry }}/${{ vars.ECR_REPOSITORY }}" >> "$GITHUB_OUTPUT"
+          # ECR tags are immutable, so include run_number to make re-runs safe
+          echo "tag=${GITHUB_SHA::7}-${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+
+      # Same layers as step 1 (build cache), now pushed with SLSA provenance.
+      - name: Push image
+        if: inputs.push
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          push: true
+          tags: ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}
+          cache-from: type=gha
+          provenance: mode=max
+          sbom: false
+
+      - uses: sigstore/cosign-installer@v3
+        if: inputs.push
+
+      # Keyless signing: identity comes from this workflow's OIDC token.
+      - name: Sign image and attach SBOM attestation
+        if: inputs.push
+        env:
+          REF: ${{ steps.meta.outputs.image }}@${{ steps.push.outputs.digest }}
+        run: |
+          cosign sign --yes "$REF"
+          cosign attest --yes --type spdxjson --predicate sbom.spdx.json "$REF"
+
+      # Prove the signature verifies against this repo's workflow identity.
+      - name: Verify signature
+        if: inputs.push
+        env:
+          REF: ${{ steps.meta.outputs.image }}@${{ steps.push.outputs.digest }}
+        run: |
+          cosign verify "$REF" \
+            --certificate-identity-regexp "^https://github.com/${{ github.repository }}/" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com >/dev/null
+          {
+            echo "### Image published and signed"
+            echo "- **Reference:** \`$REF\`"
+            echo "- **Deploy by digest**, not by tag."
+          } >> "$GITHUB_STEP_SUMMARY"

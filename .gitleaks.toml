@@ -1,0 +1,7 @@
+title = "secure-api gitleaks config"
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Test fixtures only"
+paths = ['''tests/conftest\.py''', '''\.env\.example''']
