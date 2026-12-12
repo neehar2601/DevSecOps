@@ -36,14 +36,15 @@ jobs:
           file: docker/Dockerfile
           load: true
           push: false
+          pull: true
           tags: ${{ env.LOCAL_IMAGE }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      # 2. Gate: fail on fixable HIGH/CRITICAL in the image (OS + Python packages).
-      #    Accepted risks go in .trivyignore with a reason and an expiry date.
-       - name: Trivy image scan (SARIF for Security tab)
-        uses: aquasecurity/trivy-action@v0.36.0   # or your pinned SHA
+      # 2. Scan the image (OS + Python packages + secrets baked into layers).
+      #    First pass never fails: it only feeds the GitHub Security tab.
+      - name: Trivy image scan (SARIF report)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: ${{ env.LOCAL_IMAGE }}
           severity: HIGH,CRITICAL
@@ -51,20 +52,23 @@ jobs:
           exit-code: "0"
           format: sarif
           output: trivy-image.sarif
-
       - uses: github/codeql-action/upload-sarif@v3
         if: always() && hashFiles('trivy-image.sarif') != ''
         with:
           sarif_file: trivy-image.sarif
           category: trivy-image
 
-      - name: Trivy image scan (gate, readable table)
-        uses: aquasecurity/trivy-action@v0.36.0
+      #    Second pass is the gate: fails on fixable HIGH/CRITICAL and prints a
+      #    readable table (package, installed version, fixed version, CVE) in the log.
+      #    Accepted risks go in .trivyignore with a reason and an expiry date.
+      - name: Trivy image scan (gate)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: ${{ env.LOCAL_IMAGE }}
           severity: HIGH,CRITICAL
           ignore-unfixed: true
           exit-code: "1"
+          format: table
 
       # 3. Software bill of materials.
       - name: Generate SBOM (SPDX)
@@ -107,6 +111,7 @@ jobs:
           context: .
           file: docker/Dockerfile
           push: true
+          pull: true
           tags: ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}
           cache-from: type=gha
           provenance: mode=max
