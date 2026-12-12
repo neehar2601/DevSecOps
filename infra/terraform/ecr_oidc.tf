@@ -3,6 +3,17 @@ variable "github_repo" {
   type        = string
 }
 
+variable "github_oidc_subject" {
+  description = <<-EOT
+    Exact OIDC "sub" claim allowed to assume the push role. Leave null to use the classic
+    format (repo:owner/name:ref:refs/heads/main). GitHub can instead issue IDs in the claim,
+    e.g. repo:owner@123/name@456:ref:refs/heads/main: print the real value in a workflow
+    run and pass it here. The ID form is stricter, since it survives repo renames/transfers.
+  EOT
+  type        = string
+  default     = null
+}
+
 variable "create_oidc_provider" {
   description = "Set false if the account already has the GitHub OIDC provider (only one per URL is allowed)"
   type        = bool
@@ -76,6 +87,7 @@ resource "aws_iam_openid_connect_provider" "github" {
 data "aws_caller_identity" "current" {}
 
 locals {
+  oidc_subject      = coalesce(var.github_oidc_subject, "repo:${var.github_repo}:ref:refs/heads/main")
   oidc_provider_arn = var.create_oidc_provider ? aws_iam_openid_connect_provider.github[0].arn : "arn:aws:iam::${data.aws_caller_identity.current.account_id}:oidc-provider/token.actions.githubusercontent.com"
 }
 
@@ -95,7 +107,7 @@ data "aws_iam_policy_document" "trust" {
     condition {
       test     = "StringEquals"
       variable = "token.actions.githubusercontent.com:sub"
-      values   = ["repo:${var.github_repo}:ref:refs/heads/main"]
+      values   = [local.oidc_subject]
     }
   }
 }

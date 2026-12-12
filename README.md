@@ -63,6 +63,8 @@ PR / push --> gitleaks | ruff | pytest (80% gate) | Semgrep | CodeQL | Trivy fs 
 
 ### One-time setup
 1. `cd infra/terraform && terraform init && terraform apply -var github_repo=<owner>/<repo>`
+   If the role assumption fails with "Not authorized", print the real `sub` claim (see the debug step in the
+   build workflow history) and pass it: `-var 'github_oidc_subject=repo:<owner>@<id>/<repo>@<id>:ref:refs/heads/main'`
    (add `-var create_oidc_provider=false` if the account already has the GitHub OIDC provider)
 2. In the GitHub repo: **Settings > Secrets and variables > Actions > Variables** add
    `AWS_ROLE_ARN` (output `github_role_arn`), `AWS_REGION`, `ECR_REPOSITORY` (default `secure-api`).
