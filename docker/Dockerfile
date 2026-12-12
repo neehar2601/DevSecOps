@@ -8,6 +8,14 @@ COPY requirements-lock.txt .
 RUN pip install -r requirements-lock.txt
 
 FROM python:3.12-slim
+# Changes on every CI run so this layer is never served from cache with stale OS packages.
+ARG CACHE_BUST=none
+# Apply Debian security fixes published after the base image was built.
+# hadolint ignore=DL3005
+RUN echo "patch round: ${CACHE_BUST}" \
+    && apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get -y upgrade --no-install-recommends \
+    && rm -rf /var/lib/apt/lists/*
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PATH="/opt/venv/bin:$PATH"
 RUN groupadd --system --gid 10001 app && \
     useradd --system --uid 10001 --gid app --no-create-home --shell /usr/sbin/nologin app

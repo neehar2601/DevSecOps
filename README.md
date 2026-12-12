@@ -70,4 +70,4 @@ PR / push --> gitleaks | ruff | pytest (80% gate) | Semgrep | CodeQL | Trivy fs 
 3. **Settings > Branches**: protect `main`, require PRs and make every CI job a required check.
 4. Enable Dependabot alerts, secret scanning and push protection (Settings > Code security).
 
-**Pull requests build and scan the image but never push or touch AWS.** 
+Pull requests build and scan the image but never push or touch AWS.

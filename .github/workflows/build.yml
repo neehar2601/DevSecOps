@@ -37,6 +37,7 @@ jobs:
           load: true
           push: false
           pull: true
+          build-args: CACHE_BUST=${{ github.run_id }}
           tags: ${{ env.LOCAL_IMAGE }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
@@ -112,6 +113,7 @@ jobs:
           file: docker/Dockerfile
           push: true
           pull: true
+          build-args: CACHE_BUST=${{ github.run_id }}
           tags: ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}
           cache-from: type=gha
           provenance: mode=max
