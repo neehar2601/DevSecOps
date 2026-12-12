@@ -42,20 +42,29 @@ jobs:
 
       # 2. Gate: fail on fixable HIGH/CRITICAL in the image (OS + Python packages).
       #    Accepted risks go in .trivyignore with a reason and an expiry date.
-      - name: Trivy image scan (gate)
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+       - name: Trivy image scan (SARIF for Security tab)
+        uses: aquasecurity/trivy-action@v0.36.0   # or your pinned SHA
         with:
           image-ref: ${{ env.LOCAL_IMAGE }}
           severity: HIGH,CRITICAL
           ignore-unfixed: true
-          exit-code: "1"
+          exit-code: "0"
           format: sarif
           output: trivy-image.sarif
+
       - uses: github/codeql-action/upload-sarif@v3
         if: always() && hashFiles('trivy-image.sarif') != ''
         with:
           sarif_file: trivy-image.sarif
           category: trivy-image
+
+      - name: Trivy image scan (gate, readable table)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: ${{ env.LOCAL_IMAGE }}
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
 
       # 3. Software bill of materials.
       - name: Generate SBOM (SPDX)
