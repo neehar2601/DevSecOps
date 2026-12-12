@@ -70,7 +70,7 @@ jobs:
       # ---- Everything below runs only on main, after the scan passed ----
       - name: Configure AWS credentials (OIDC, no static keys)
         if: inputs.push
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@v6
         with:
           role-to-assume: ${{ vars.AWS_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION }}
