@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM python:3.12-slim AS build
+FROM python:3.15-slim AS build
 ENV PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
 WORKDIR /build
 RUN python -m venv /opt/venv
@@ -7,7 +7,7 @@ ENV PATH="/opt/venv/bin:$PATH"
 COPY requirements-lock.txt .
 RUN pip install -r requirements-lock.txt
 
-FROM python:3.12-slim
+FROM python:3.15-slim
 # Changes on every CI run so this layer is never served from cache with stale OS packages.
 ARG CACHE_BUST=none
 # Apply Debian security fixes published after the base image was built.
