@@ -30,7 +30,7 @@ jobs:
 
       # 1. Build locally, nothing leaves the runner yet.
       - name: Build image (not pushed)
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: docker/Dockerfile
@@ -118,7 +118,7 @@ jobs:
       - name: Push image
         if: inputs.push
         id: push
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: docker/Dockerfile
