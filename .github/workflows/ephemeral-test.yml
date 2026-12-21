@@ -1,0 +1,127 @@
+name: Ephemeral AWS test
+
+# Reusable workflow, called from ci.yml after the image is pushed and signed.
+# Provisions a short-lived EC2 instance with Terraform, runs the image on it by digest,
+# then ALWAYS destroys everything it created, even if the tests fail.
+
+on:
+  workflow_call:
+    inputs:
+      image_ref:
+        description: Image reference by digest (registry/repo@sha256:...)
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ephemeral-test
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Provision EC2, test, destroy
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write # OIDC to AWS
+    env:
+      TF_IN_AUTOMATION: "true"
+      TF_VAR_region: ${{ vars.AWS_REGION }}
+      TF_VAR_run_id: ${{ github.run_id }}-${{ github.run_attempt }}
+      TF_VAR_instance_profile_name: ${{ vars.EPHEMERAL_INSTANCE_PROFILE }}
+      IMAGE_REF: ${{ inputs.image_ref }}
+    defaults:
+      run:
+        working-directory: infra/ephemeral
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC, scoped test role)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_EPHEMERAL_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: gha-ephemeral-${{ github.run_id }}
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false
+
+      - name: Terraform init and validate
+        run: |
+          terraform init -input=false
+          terraform validate
+
+      - name: Provision (terraform apply)
+        run: terraform apply -auto-approve -input=false
+
+      - name: Wait for the instance to register with SSM
+        run: |
+          INSTANCE_ID=$(terraform output -raw instance_id)
+          STATUS=""
+          for _ in $(seq 1 60); do
+            STATUS=$(aws ssm describe-instance-information \
+              --filters "Key=InstanceIds,Values=$INSTANCE_ID" \
+              --query 'InstanceInformationList[0].PingStatus' --output text 2>/dev/null || true)
+            [ "$STATUS" = "Online" ] && break
+            sleep 10
+          done
+          [ "$STATUS" = "Online" ] || { echo "::error::instance never came online in SSM"; exit 1; }
+
+      - name: Run tests on the instance
+        run: |
+          INSTANCE_ID=$(terraform output -raw instance_id)
+          SCRIPT_B64=$(base64 -w0 scripts/run-tests.sh)
+          jq -n --arg s "$SCRIPT_B64" --arg img "$IMAGE_REF" \
+            '{commands: ["echo \($s) | base64 -d > /tmp/run-tests.sh", "IMAGE_REF=\u0027\($img)\u0027 bash /tmp/run-tests.sh"]}' \
+            > "$RUNNER_TEMP/ssm-params.json"
+          CMD_ID=$(aws ssm send-command --instance-ids "$INSTANCE_ID" \
+            --document-name AWS-RunShellScript --timeout-seconds 1500 \
+            --parameters "file://$RUNNER_TEMP/ssm-params.json" \
+            --query 'Command.CommandId' --output text)
+
+          STATUS=Pending
+          for _ in $(seq 1 300); do
+            STATUS=$(aws ssm get-command-invocation --command-id "$CMD_ID" --instance-id "$INSTANCE_ID" \
+              --query Status --output text 2>/dev/null || echo Pending)
+            case "$STATUS" in Success|Failed|Cancelled|TimedOut|Cancelling) break ;; esac
+            sleep 5
+          done
+
+          RESULT=$(aws ssm get-command-invocation --command-id "$CMD_ID" --instance-id "$INSTANCE_ID")
+          OUT=$(echo "$RESULT" | jq -r '.StandardOutputContent')
+          ERR=$(echo "$RESULT" | jq -r '.StandardErrorContent')
+          echo "$OUT"
+          [ -z "$ERR" ] || { echo "--- stderr ---"; echo "$ERR"; }
+          {
+            echo "### Ephemeral AWS test: $STATUS"
+            echo "Image: \`$IMAGE_REF\`"
+            echo '```'
+            echo "$OUT" | tail -n 60
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          [ "$STATUS" = "Success" ] || { echo "::error::tests did not pass (status: $STATUS)"; exit 1; }
+
+      - name: Destroy (terraform destroy, always)
+        if: always()
+        run: |
+          terraform destroy -auto-approve -input=false || {
+            echo "destroy failed once, retrying"; sleep 30
+            terraform destroy -auto-approve -input=false
+          }
+
+      - name: Verify nothing is left running
+        if: always()
+        run: |
+          LEFT=$(aws ec2 describe-instances \
+            --filters "Name=tag:RunId,Values=$TF_VAR_run_id" \
+                      "Name=instance-state-name,Values=pending,running,stopping,stopped,shutting-down" \
+            --query 'Reservations[].Instances[].InstanceId' --output text)
+          if [ -n "$LEFT" ]; then
+            echo "::error::test instances still present: $LEFT"; exit 1
+          fi
+          echo "No test instances left for run $TF_VAR_run_id."
+          echo "Destroyed all ephemeral resources for run \`$TF_VAR_run_id\`." >> "$GITHUB_STEP_SUMMARY"

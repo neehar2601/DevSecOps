@@ -10,6 +10,10 @@ on:
         description: Push to ECR and sign (false = build and scan only, e.g. PRs)
         type: boolean
         default: false
+    outputs:
+      image_ref:
+        description: Pushed image reference by digest (empty when nothing was pushed)
+        value: ${{ jobs.image.outputs.image_ref }}
 
 permissions:
   contents: read
@@ -17,6 +21,8 @@ permissions:
 jobs:
   image:
     runs-on: ubuntu-latest
+    outputs:
+      image_ref: ${{ steps.export.outputs.ref }}
     permissions:
       contents: read
       id-token: write
@@ -82,17 +88,6 @@ jobs:
           artifact-name: sbom.spdx.json
 
       # ---- Everything below runs only on main, after the scan passed ----
-      # TEMPORARY: prints the OIDC claims GitHub sends (decoded, token itself is not shown).
-      # Compare `sub` with the IAM trust policy, then delete this step.
-      # - name: DEBUG OIDC claims (remove after use)
-      #   if: inputs.push
-      #   run: |
-      #     TOKEN=$(curl -sH "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-      #       "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -r .value)
-      #     echo "$TOKEN" | cut -d. -f2 | tr '_-' '/+' \
-      #       | awk '{while(length($0)%4)$0=$0"="; print}' | base64 -d \
-      #       | jq '{sub, aud, repository, ref, event_name}'
-
       - name: Configure AWS credentials (OIDC, no static keys)
         if: inputs.push
         uses: aws-actions/configure-aws-credentials@v4
@@ -156,3 +151,8 @@ jobs:
             echo "- **Reference:** \`$REF\`"
             echo "- **Deploy by digest**, not by tag."
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Export image reference (by digest)
+        id: export
+        if: inputs.push
+        run: echo "ref=${{ steps.meta.outputs.image }}@${{ steps.push.outputs.digest }}" >> "$GITHUB_OUTPUT"

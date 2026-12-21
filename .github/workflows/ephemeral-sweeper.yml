@@ -1,0 +1,40 @@
+name: Ephemeral sweeper
+
+# Safety net: if a runner dies before the destroy step, terminate stale test instances.
+# Only touches instances tagged Project=secure-pipeline-demo and Purpose=ephemeral-test.
+
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sweep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_EPHEMERAL_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: gha-sweeper-${{ github.run_id }}
+
+      - name: Terminate test instances older than 60 minutes
+        run: |
+          CUTOFF=$(date -u -d '60 minutes ago' +%Y-%m-%dT%H:%M:%S+00:00)
+          IDS=$(aws ec2 describe-instances \
+            --filters "Name=tag:Project,Values=secure-pipeline-demo" \
+                      "Name=tag:Purpose,Values=ephemeral-test" \
+                      "Name=instance-state-name,Values=pending,running,stopping,stopped" \
+            --output json \
+            | jq -r --arg c "$CUTOFF" '[.Reservations[].Instances[] | select(.LaunchTime < $c) | .InstanceId] | join(" ")')
+          if [ -z "$IDS" ]; then echo "Nothing to sweep."; exit 0; fi
+          echo "Terminating stale test instances: $IDS"
+          # shellcheck disable=SC2086
+          aws ec2 terminate-instances --instance-ids $IDS
