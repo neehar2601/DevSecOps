@@ -51,6 +51,7 @@ resource "aws_security_group" "test" {
 
 resource "aws_instance" "test" {
   #checkov:skip=CKV_AWS_88:Public IP is only for outbound access to ECR and SSM. The security group has no inbound rules.
+  #checkov:skip=CKV_AWS_126:Detailed monitoring is pointless for a 10-minute throwaway instance, and enabling it needs an extra IAM permission (ec2:MonitorInstances)
   ami                         = data.aws_ami.al2023.id
   instance_type               = var.instance_type
   subnet_id                   = data.aws_subnets.default.ids[0]
@@ -58,7 +59,7 @@ resource "aws_instance" "test" {
   iam_instance_profile        = var.instance_profile_name
   associate_public_ip_address = true
   ebs_optimized               = true
-  monitoring                  = true
+  monitoring                  = false
 
   # IMDSv2 only; hop limit 1 stops containers on the host from reaching the metadata service.
   metadata_options {
