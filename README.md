@@ -1,75 +1,297 @@
-# Secure API - DevSecOps showcase (app + observability)
+# Secure API: an end-to-end DevSecOps showcase
 
-FastAPI + Postgres + JWT auth, instrumented so the same metrics are available in
-**Prometheus** (scrape `/metrics`) and **CloudWatch** (Embedded Metric Format on stdout).
+![CI/CD](https://github.com/neehar2601/DevSecOps/actions/workflows/ci.yml/badge.svg)
 
-## Run locally
-```bash
-cp .env.example .env            # fill JWT_SECRET (openssl rand -hex 32) and POSTGRES_PASSWORD
-docker compose up --build
+A small FastAPI service whose real purpose is to demonstrate a **secure delivery pipeline**:
+every change is automatically tested, scanned and gated, and the container image that comes
+out the other end is published through a keyless, least-privilege path and is **signed,
+inventoried (SBOM) and traceable** back to the exact commit that built it.
+
+The guiding rule for every control in this repository:
+
+> It must be **visible** (shows up in a log, report or the Security tab), **enforced** (the
+> pipeline fails when it finds a problem) and **explained** (the reason is written down).
+
+---
+
+## Contents
+1. [What is in the repository](#1-what-is-in-the-repository)
+2. [Architecture](#2-architecture)
+3. [The pipeline, stage by stage](#3-the-pipeline-stage-by-stage)
+4. [Why we chose this design (decision log)](#4-why-we-chose-this-design-decision-log)
+5. [Security controls mapped to threats](#5-security-controls-mapped-to-threats)
+6. [Evidence: the published image is signed and has an SBOM](#6-evidence-the-published-image-is-signed-and-has-an-sbom)
+7. [Problems we hit and how we solved them](#7-problems-we-hit-and-how-we-solved-them)
+8. [Monitoring: Prometheus and CloudWatch](#8-monitoring-prometheus-and-cloudwatch)
+9. [Run it locally](#9-run-it-locally)
+10. [Set up the pipeline on your own fork](#10-set-up-the-pipeline-on-your-own-fork)
+11. [Known gaps and roadmap](#11-known-gaps-and-roadmap)
+
+---
+
+## 1. What is in the repository
+
 ```
-| What | Where |
+.
+├── app/                     FastAPI application (auth, items, metrics, logging)
+├── tests/unit/              Unit tests (JWT edge cases, ownership, metrics, config)
+├── docker/Dockerfile        Multi-stage, non-root, patched final image
+├── docker-compose.yml       Local stack: API, Postgres, Prometheus, Grafana
+├── monitoring/              Prometheus config and alert rules, Grafana dashboard
+├── deploy/k8s/app.yaml      Hardened Deployment, NetworkPolicy, ServiceMonitor
+├── infra/terraform/         ECR + KMS, GitHub OIDC roles, ephemeral-test access, CloudWatch alarms
+├── infra/ephemeral/         Short-lived EC2 test environment (created and destroyed per run)
+├── .github/workflows/
+│   ├── ci.yml               Security and quality gates, then calls build.yml
+│   ├── build.yml            Build, scan, SBOM, push, sign, attest, verify
+│   ├── ephemeral-test.yml   Terraform apply, test on EC2 via SSM, Terraform destroy
+│   └── ephemeral-sweeper.yml Hourly cleanup of stale test instances
+├── .github/dependabot.yml   Weekly update PRs (pip, Docker, Actions, Terraform)
+├── requirements-lock.txt    Exact, pinned runtime dependencies
+├── .trivyignore             Accepted vulnerabilities (reason + expiry required)
+└── .gitleaks.toml           Secret-scanner configuration
+```
+
+## 2. Architecture
+
+```mermaid
+flowchart LR
+  dev["Developer"] -->|"PR or push"| gh["GitHub"]
+  gh --> gates
+  subgraph gates["ci.yml gates (run in parallel)"]
+    s1["gitleaks"]
+    s2["ruff"]
+    s3["pytest, 80% gate"]
+    s4["Semgrep and CodeQL"]
+    s5["Trivy fs and pip-audit"]
+    s6["Checkov and hadolint"]
+  end
+  gates -->|"all green"| img
+  subgraph img["build.yml image job"]
+    b1["Build, not pushed"] --> b2["Trivy image gate"] --> b3["SBOM"]
+  end
+  b3 -->|"main only, OIDC to AWS"| push["Push to ECR"]
+  push --> sign["cosign sign and SBOM attestation"] --> ver["cosign verify"]
+  ver --> eph["Ephemeral EC2 test: terraform apply, test, terraform destroy"]
+```
+
+| Layer | What we built | Main tools |
+|---|---|---|
+| Application | REST API, Postgres, JWT login, per-user items | FastAPI, SQLAlchemy, PyJWT, bcrypt |
+| Observability | Prometheus `/metrics` and CloudWatch EMF, JSON logs, alerts, dashboard | prometheus-client, Grafana |
+| CI gates | Secrets, lint, tests, SAST, dependencies, IaC, Dockerfile | gitleaks, ruff, pytest, Semgrep, CodeQL, Trivy, pip-audit, Checkov, hadolint |
+| Image supply chain | Build, scan, SBOM, push, sign, attest, verify | Buildx, Trivy, Syft, cosign |
+| AWS | ECR, KMS key, GitHub OIDC provider and push role, alarms | Terraform |
+| Maintenance | Automated dependency and action updates | Dependabot |
+
+## 3. The pipeline, stage by stage
+
+Pull requests run everything up to the SBOM and **never touch AWS**. Only pushes to `main`
+continue to publish.
+
+| Stage | Tool | Fails the build on |
+|---|---|---|
+| Secrets | gitleaks (full history) | any leaked secret |
+| Lint | ruff, including bandit-style rules | any finding or formatting drift |
+| Unit tests | pytest + coverage | coverage below 80% |
+| SAST | Semgrep, CodeQL | any finding |
+| Dependencies | Trivy filesystem scan, pip-audit | fixable HIGH or CRITICAL |
+| IaC and workflows | Checkov | any failed check |
+| Dockerfile | hadolint | warnings and above |
+| Image | Trivy (report pass, then gate pass) | fixable HIGH or CRITICAL |
+| Inventory | Syft SBOM (SPDX) | n/a (always produced) |
+| Publish (main only) | OIDC login, push to ECR | n/a |
+| Provenance (main only) | cosign sign, SBOM attestation, verify | verification failure |
+| Ephemeral AWS test (main only) | Terraform, EC2, SSM, 22 smoke and hardening checks, OWASP ZAP API scan | any failed check or High ZAP alert; the instance is destroyed either way |
+
+## 4. Why we chose this design (decision log)
+
+| # | Decision | Why | Trade-off |
+|---|---|---|---|
+| 1 | GitHub Actions + AWS | GitHub issues OIDC tokens AWS accepts directly (no stored keys); SARIF results land in the Security tab | Tied to GitHub's ecosystem |
+| 2 | Deliberately small app | The pipeline is the product; the app still has real attack surface (auth, ownership, SQL, input) for tests and scanners | Not a realistic business domain |
+| 3 | Many layered gates | Each tool finds a different class of problem; none replaces another | More jobs and more tuning |
+| 4 | Gates run in parallel, image job waits for all | Fast feedback, and a bad commit can never reach a registry | Image job starts only after the slowest gate |
+| 5 | One reusable `build.yml` with a `push` flag | PRs get identical scanning without AWS access; one definition cannot drift | Slightly harder to read than one file |
+| 6 | Build, scan, SBOM, **then** push | Nothing leaves the runner until it is clean; the push reuses the build cache so the scanned layers are the pushed layers | Builds the image twice (second is cached) |
+| 7 | OIDC instead of access keys | No long-lived secret exists; the role trusts one repo's `main` branch, bound to its numeric ids | Needs one-time Terraform setup |
+| 8 | Least-privilege IAM | Role can push to one ECR repo; the only `*` resource is `ecr:GetAuthorizationToken`, which AWS cannot scope | Debugging denials needs care |
+| 9 | ECR: immutable tags, scan on push, KMS | A tag can never be repointed; encryption at rest with rotation | Tags include the run number so re-runs do not collide |
+| 10 | Keyless cosign signing + SBOM attestation + provenance | No signing key to leak; proves which workflow built the image and what it contains | Verification needs cosign |
+| 11 | One metrics API, two backends (Prometheus, CloudWatch EMF) | Requirement was either; EMF needs no SDK or extra IAM permissions | `/metrics` must be network-restricted |
+| 12 | Pinned lockfile + Dependabot | What is tested is what ships; scanners read exact versions; updates still flow through the gates | Lockfile must be regenerated on bumps |
+| 13 | Pin third-party actions by commit SHA (Trivy done, rest in progress) | A tag can be moved after review, a commit cannot | SHA bumps rely on Dependabot |
+| 14 | Patch OS packages in the final image (`apt-get upgrade`) and bust the cache each run | Fixes exist; ignoring or lowering the gate would hide real issues; caching could otherwise keep stale packages | Builds are not bit-for-bit reproducible |
+| 15 | Minimal Terraform first (ECR + OIDC only) | Everything needed for the first push, little cost, easy to debug; EKS comes later | Deploy stage not yet covered |
+| 16 | Test the published image on a short-lived EC2 instance (Terraform apply, test, destroy) | Proves the exact digest works in real AWS (instance role pulling from ECR, IMDSv2, CloudWatch metric lines) before anything reaches EKS; the digest that passes is the one that gets promoted | Adds a few minutes and a few cents per run |
+| 17 | Reach the instance through SSM, with no SSH, no key pair and no inbound rules | Nothing is exposed to the internet; tests run on the instance against localhost | Needs the SSM agent and outbound HTTPS |
+| 18 | CI can launch and terminate tagged test instances but cannot create IAM | The instance role is created once by Terraform; the CI role is limited by region, tag, instance type and `iam:PassRole` of that single role | First run may reveal a missing permission |
+| 19 | State stays local inside the single job; an hourly sweeper terminates stale test instances | Apply, test and destroy share one runner, so no state bucket is needed yet; the sweeper covers a runner that dies mid-run | Remote state (S3 with locking) is the better long-term answer |
+| 20 | Every exception is documented in place | `.trivyignore` (reason, expiry), Checkov skips, hadolint ignore: a silent suppression looks the same as a missed finding | A little more writing |
+| 21 | Run an OWASP ZAP API scan from the test instance, gating on High alerts | Attacks the running container with fuzzed requests built from its OpenAPI spec, over the private Docker network, so nothing is exposed | Unauthenticated for now, so protected routes are only probed at the door |
+
+## 5. Security controls mapped to threats
+
+| Threat | Control |
 |---|---|
-| API docs | http://localhost:8000/docs |
-| Prometheus | http://localhost:9090 (alerts at /alerts) |
-| Grafana | http://localhost:3000 (admin / `GRAFANA_PASSWORD`), dashboard "Secure API" |
+| Secret committed to git | gitleaks on full history, `.env` git-ignored, app refuses to start without `JWT_SECRET` |
+| Forged or replayed token | Pinned JWT algorithm, `exp` and `sub` required, tests for `alg=none`, tampering, expiry |
+| User enumeration and brute force | Identical responses for unknown user and wrong password, equalised hashing time, failed-login metric and alert |
+| Access to another user's data | Ownership checks on every item route; 404 instead of 403 so ids cannot be probed |
+| SQL injection | Parameterised queries via SQLAlchemy; injection payload covered by a test |
+| Vulnerable dependency or OS package | Trivy (filesystem and image), pip-audit, Dependabot |
+| Misconfigured infrastructure | Checkov on Terraform, Kubernetes and Dockerfile; hadolint |
+| Stolen cloud credentials | None exist: short-lived OIDC credentials, role limited to one repo's `main` branch and one ECR repo |
+| Tampered or untrusted image | Immutable tags, signature and SBOM attestation, verification step; cluster-side enforcement still to do |
+| Compromised third-party action | Least-privilege `GITHUB_TOKEN`, SHA pinning, Dependabot |
+| Container breakout and lateral movement | Non-root, read-only filesystem, dropped capabilities, restricted Pod Security, default-deny NetworkPolicy |
 
-## Tests
+## 6. Evidence: the published image is signed and has an SBOM
+
+After the pipeline pushed run 21 (`5720c98-21`) to ECR, the signature and the SBOM attestation
+were verified from a developer machine, against the workflow's identity:
+
 ```bash
-pip install -r requirements.txt -r requirements-dev.txt
-pytest --cov=app --cov-fail-under=80
-ruff check .
+IMG=<account-id>.dkr.ecr.ap-south-1.amazonaws.com/secure-api@sha256:f866f7b9a34a06b45b30f96c976720dc83356fcd92e21b14162d0bda3448004e
+
+cosign verify $IMG \
+  --certificate-identity-regexp '^https://github.com/neehar2601/DevSecOps/' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+
+cosign verify-attestation --type spdxjson $IMG \
+  --certificate-identity-regexp '^https://github.com/neehar2601/DevSecOps/' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  | jq -r '.payload' | base64 -d | jq '.predicate.packages | length'
 ```
 
-## Monitoring backends
+Result (trimmed):
+
+```
+Verification for <account-id>.dkr.ecr.ap-south-1.amazonaws.com/secure-api@sha256:f866f7b9... --
+The following checks were performed on each of these signatures:
+  - The cosign claims were validated
+  - Existence of the claims in the transparency log was verified offline
+  - The code-signing certificate was verified using trusted certificate authority certificates
+
+Certificate subject:      https://github.com/neehar2601/DevSecOps/.github/workflows/build.yml@refs/heads/main
+Certificate issuer URL:   https://token.actions.githubusercontent.com
+GitHub Workflow Trigger:  push
+GitHub Workflow SHA:      5720c9871463ee5355ad43ce10c80278c575ca21
+GitHub Workflow Name:     CI/CD
+GitHub Workflow Repository: neehar2601/DevSecOps
+GitHub Workflow Ref:      refs/heads/main
+130                        <- packages listed in the SBOM
+```
+
+What this proves:
+
+- **Origin:** the image was signed by `build.yml` on the `main` branch of this repository, triggered by a push, at commit `5720c98`, which matches the image tag.
+- **Integrity:** the signature is recorded in the public transparency log and the certificate chains to a trusted authority.
+- **Contents:** the attached SBOM lists 130 packages, so every component in the image can be inventoried and re-checked against future vulnerability data.
+- **No signing key exists** to steal: the signature identity is the workflow itself.
+
+In ECR each build leaves a tagged image plus `sha256-<digest>.sig` (signature) and
+`sha256-<digest>.att` (SBOM attestation) entries. Deploy by **digest**, not by tag.
+
+## 7. Problems we hit and how we solved them
+
+| Problem | Root cause | Fix and lesson |
+|---|---|---|
+| App unreachable on port 8000 | Postgres only reads its password when it first creates the volume; an older volume had a different one | `docker compose down -v`. DB settings were later split into host/user/password parts so special characters are safe |
+| Checkov flagged our own manifests | Default namespace, no NetworkPolicy, secrets as env vars, KMS policy `*` | Added namespace + Pod Security + NetworkPolicy; documented skips with reasons. Skip comments must sit inside the Terraform block |
+| `trivy-action@0.28.0` not found | Tag chosen from memory; the project now uses `v`-prefixed tags after re-issuing a compromised release | Looked up the release, pinned to the v0.36.0 commit SHA. Verify versions from the source |
+| Trivy gate failed with no visible reason | Output was SARIF written to a file | Two passes: SARIF report (never fails) and a table-format gate. A gate must explain its failures |
+| 9 HIGH findings in the base image | glibc, OpenSSL and zstd packages in `python:3.12-slim` lacked published fixes | `apt-get upgrade` in the final stage, documented hadolint exception, `CACHE_BUST` build arg so the layer is never served stale |
+| `Not authorized to perform sts:AssumeRoleWithWebIdentity` | The OIDC `sub` claim contained numeric owner and repo ids, not just names | Printed the real claims, set the trust policy via a `github_oidc_subject` variable. Observe the real input instead of re-reading config |
+| ECR push denied | `ECR_REPOSITORY` held the full URL, so the image path contained the registry host twice | Set it to `secure-api` (name only). Read the resource in an IAM error, not just the action |
+
+## 8. Monitoring: Prometheus and CloudWatch
+
 `METRICS_BACKEND` = `prometheus` | `cloudwatch` | `both` | `none`
 
 | Metric | Prometheus | CloudWatch (namespace `DevSecOpsDemo`) |
 |---|---|---|
 | Requests | `http_requests_total{method,path,status}` | `RequestCount` by Service / StatusClass / Method+Path |
-| Latency | `http_request_duration_seconds` (histogram) | `Latency` (ms, supports p95/p99) |
-| In flight | `http_requests_in_progress` | - |
+| Latency | `http_request_duration_seconds` (histogram) | `Latency` in ms (p95 and p99 available) |
+| In flight | `http_requests_in_progress` | none |
 | Logins | `auth_login_attempts_total{result}` | `LoginAttempts` by Result |
-| Item ops | `items_operations_total{operation}` | `ItemOperations` by Operation |
+| Item operations | `items_operations_total{operation}` | `ItemOperations` by Operation |
 
-* **Prometheus on Kubernetes:** `deploy/k8s/app.yaml` includes a `ServiceMonitor`.
-* **CloudWatch:** EMF lines are metrics once container logs reach CloudWatch Logs
-  (ECS awslogs, or Fluent Bit / CloudWatch agent on EKS). Alarms: `infra/terraform/monitoring.tf`.
-* `path` labels use the route template (`/items/{item_id}`), unknown URLs collapse to
-  `unmatched`, so scanners cannot blow up metric cardinality.
-* `/metrics` is unauthenticated: in the cluster, restrict it with a NetworkPolicy and
-  do not route it through the public ingress.
-* Logs are JSON with a `request_id` that is also returned as `X-Request-ID`.
+- **Prometheus:** scrape `GET /metrics`. On Kubernetes, `deploy/k8s/app.yaml` includes a `ServiceMonitor`.
+- **CloudWatch:** metrics are written as Embedded Metric Format lines on stdout and become metrics once
+  container logs reach CloudWatch Logs. Alarms (5xx, p95 latency, failed logins) are in
+  `infra/terraform/monitoring.tf`.
+- Path labels use the route template (`/items/{item_id}`) and unknown URLs collapse to `unmatched`,
+  so scanners cannot create unlimited label values.
+- `/metrics` is unauthenticated: restrict it with a NetworkPolicy and keep it off the public ingress.
 
-## Security controls in the app
-No default secrets (startup fails without `JWT_SECRET`), pinned JWT algorithm with required
-`exp`/`sub`, bcrypt, constant-time-ish login for unknown users, per-user item isolation
-(404 not 403), input validation, parameterised queries via SQLAlchemy, security headers,
-non-root read-only container with all capabilities dropped.
+## 9. Run it locally
 
-## CI/CD pipeline (GitHub Actions)
-
-`ci.yml` runs on every PR and push to `main`; `build.yml` is a reusable workflow it calls last.
-
-```
-PR / push --> gitleaks | ruff | pytest (80% gate) | Semgrep | CodeQL | Trivy fs + pip-audit | Checkov | hadolint
-                                              |  all green
-                                              v
-              build image --> Trivy image gate (HIGH/CRITICAL) --> SBOM
-                                              |  main only
-                                              v
-              OIDC to AWS --> push to ECR --> cosign sign + SBOM attestation --> cosign verify
+```bash
+cp .env.example .env     # set JWT_SECRET (openssl rand -hex 32) and POSTGRES_PASSWORD
+docker compose up --build
 ```
 
-### One-time setup
-1. `cd infra/terraform && terraform init && terraform apply -var github_repo=<owner>/<repo>`
-   If the role assumption fails with "Not authorized", print the real `sub` claim (see the debug step in the
-   build workflow history) and pass it: `-var 'github_oidc_subject=repo:<owner>@<id>/<repo>@<id>:ref:refs/heads/main'`
-   (add `-var create_oidc_provider=false` if the account already has the GitHub OIDC provider)
-2. In the GitHub repo: **Settings > Secrets and variables > Actions > Variables** add
-   `AWS_ROLE_ARN` (output `github_role_arn`), `AWS_REGION`, `ECR_REPOSITORY` (default `secure-api`).
-   These are variables, not secrets: nothing sensitive is stored in GitHub.
-3. **Settings > Branches**: protect `main`, require PRs and make every CI job a required check.
-4. Enable Dependabot alerts, secret scanning and push protection (Settings > Code security).
+| What | Where |
+|---|---|
+| API docs | http://localhost:8000/docs |
+| Prometheus (alerts at `/alerts`) | http://localhost:9090 |
+| Grafana, dashboard "Secure API - Service & Security" | http://localhost:3000 (user `admin`, password from `GRAFANA_PASSWORD`, default `change-me-locally`) |
 
-Pull requests build and scan the image but never push or touch AWS.
+Tests and lint:
+
+```bash
+pip install -r requirements-lock.txt -r requirements-dev.txt
+pytest --cov=app --cov-fail-under=80
+ruff check . && ruff format --check .
+```
+
+If the API cannot reach Postgres after you change `POSTGRES_PASSWORD`, delete the old volume with
+`docker compose down -v`; Postgres only applies the password when it first creates its data.
+
+## 10. Set up the pipeline on your own fork
+
+1. **AWS resources** (needs your own AWS credentials once):
+   ```bash
+   cd infra/terraform
+   terraform init
+   terraform apply \
+     -var github_repo=<owner>/<repo> \
+     -var 'github_oidc_subject=repo:<owner>@<owner id>/<repo>@<repo id>:ref:refs/heads/main'
+   ```
+   The `sub` claim format depends on the repository; omit `github_oidc_subject` to use the classic
+   `repo:<owner>/<repo>:ref:refs/heads/main` form, and if role assumption fails with "Not authorized"
+   print the real claims from a workflow run. Add `-var create_oidc_provider=false` if the account
+   already has the GitHub OIDC provider.
+2. **GitHub variables** (Settings, Secrets and variables, Actions, Variables; these are not secrets):
+   `AWS_ROLE_ARN` (Terraform output `github_role_arn`), `AWS_REGION`, and `ECR_REPOSITORY`
+   (the repository **name only**, `secure-api`). For the ephemeral test stage add
+   `AWS_EPHEMERAL_ROLE_ARN` (output `ephemeral_role_arn`) and `EPHEMERAL_INSTANCE_PROFILE`
+   (output `ephemeral_instance_profile`). The test stage needs a **default VPC** in the region
+   and uses an x86_64 image (the pipeline builds on an x86_64 runner).
+3. **Protect `main`:** require pull requests and make every CI job a required status check.
+   Without this the gates are only advisory.
+4. **Turn on** Dependabot alerts and security updates, secret scanning and push protection
+   (Settings, Code security).
+
+## 11. Known gaps and roadmap
+
+Honest list of what is **not** done yet:
+
+- Branch protection and required checks (until enabled, gates are advisory).
+- Most GitHub Actions are tag-pinned, not SHA-pinned (Trivy already is).
+- The ECR lifecycle rule counts images, and each build leaves five entries (image, two child
+  manifests, signature, attestation), so 30 covers only a few builds and could expire a signature.
+  Switch it to age-based expiry (for example 90 days).
+- No rate limiting on `/auth/login` (an attack is detected by the alert, not blocked) and no
+  Alertmanager, so nobody is notified.
+- The ZAP scan is unauthenticated (protected routes answer 401) and uses the floating `zaproxy:stable` tag; authenticated scanning, a pinned ZAP digest and exporting the HTML report (for example to S3) are follow-ups. No separate integration test suite yet.
+- The "tests passed" attestation on the image digest is not built: ECR immutable tags reject appending a second attestation to the same digest, so it needs OCI referrers or GitHub's attestation store instead.
+- No EKS deployment yet; the next step is promoting the tested digest to the cluster.
+- Nothing in a cluster verifies signatures yet (planned: Kyverno).
+- Terraform state is local. The ephemeral stage keeps it inside one job (an hourly sweeper covers orphans); the persistent stack should move to an S3 backend with locking, with `terraform plan` on pull requests.
+- Pre-commit hooks (gitleaks, ruff, hadolint) are designed but not yet committed.
+
+Planned next: EKS with ArgoCD staging deploy, OWASP ZAP against it, Kyverno policy admitting only
+images signed by this workflow, a STRIDE threat model, and demo PRs from a deliberately vulnerable
+branch showing the pipeline blocking each class of problem.
