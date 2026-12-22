@@ -60,6 +60,19 @@ jobs:
             coverage.xml
             junit.xml
 
+  frontend-tests:
+    name: Frontend tests (jsdom)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: tests/frontend
+    steps:
+      - uses: actions/checkout@v4
+      - run: npm ci --ignore-scripts
+      - run: npm test
+      - name: Audit npm dependencies
+        run: npm audit --audit-level=high
+
   # ---------- 3. Static analysis ----------
   sast-semgrep:
     name: SAST (Semgrep)
@@ -74,7 +87,7 @@ jobs:
       - name: Run Semgrep (fails on any finding)
         run: |
           pip install semgrep
-          semgrep scan --config p/python --config p/owasp-top-ten --config p/jwt \
+          semgrep scan --config p/python --config p/javascript --config p/owasp-top-ten --config p/jwt \
             --sarif --output semgrep.sarif --error app
       - uses: github/codeql-action/upload-sarif@v3
         if: always() && hashFiles('semgrep.sarif') != ''
@@ -91,7 +104,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: github/codeql-action/init@v3
-        with: { languages: python, queries: security-extended }
+        with: { languages: "python,javascript", queries: security-extended }
       - uses: github/codeql-action/analyze@v3
 
   # ---------- 4. Dependencies ----------
@@ -165,6 +178,7 @@ jobs:
       - secrets-scan
       - lint
       - unit-tests
+      - frontend-tests
       - sast-semgrep
       - sast-codeql
       - sca

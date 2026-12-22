@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Secure API: your items</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+
+  <header class="topbar">
+    <div class="brand"><span class="logo" aria-hidden="true"></span><span>Secure API</span></div>
+    <div class="topbar-right">
+      <ul class="status" aria-label="Service status">
+        <li><span class="dot" id="dot-health"></span><span id="txt-health">API: checking</span></li>
+        <li><span class="dot" id="dot-ready"></span><span id="txt-ready">Database: checking</span></li>
+      </ul>
+      <div id="user-box" class="user-box" hidden>
+        <span id="whoami" class="whoami"></span>
+        <button type="button" id="logout" class="btn ghost">Sign out</button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main">
+    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+    <section id="auth-view" class="card narrow" aria-labelledby="auth-title">
+      <h1 id="auth-title" tabindex="-1">Welcome back</h1>
+      <p id="auth-sub" class="muted">Sign in to manage your items.</p>
+
+      <div class="tabs" role="group" aria-label="Sign in or create an account">
+        <button type="button" id="tab-login" class="tab active" aria-pressed="true">Sign in</button>
+        <button type="button" id="tab-register" class="tab" aria-pressed="false">Create account</button>
+      </div>
+
+      <form id="auth-form" novalidate>
+        <label for="username">Username</label>
+        <input id="username" name="username" type="text" autocomplete="username"
+               autocapitalize="none" spellcheck="false" required minlength="3" maxlength="50"
+               pattern="[A-Za-z0-9_.\-]+">
+        <label for="password">Password</label>
+        <input id="password" name="password" type="password" autocomplete="current-password"
+               required minlength="8" maxlength="72">
+        <p id="auth-hint" class="hint" hidden>Username: 3 to 50 letters, digits, dot, dash or underscore. Password: 8 to 72 characters.</p>
+        <p id="auth-error" class="error" role="alert" hidden></p>
+        <button type="submit" id="auth-submit" class="btn primary block">Sign in</button>
+      </form>
+    </section>
+
+    <section id="items-view" hidden aria-labelledby="items-title">
+      <div class="card">
+        <h2 id="new-title">New item</h2>
+        <form id="item-form" novalidate>
+          <label for="item-title">Title</label>
+          <input id="item-title" name="title" type="text" required maxlength="100" autocomplete="off">
+          <label for="item-desc">Description <span class="muted">(optional)</span></label>
+          <textarea id="item-desc" name="description" rows="3" maxlength="500"></textarea>
+          <p id="item-error" class="error" role="alert" hidden></p>
+          <button type="submit" id="item-submit" class="btn primary">Add item</button>
+        </form>
+      </div>
+
+      <div class="list-head">
+        <h2 id="items-title" tabindex="-1">Your items</h2>
+        <span id="count" class="badge">0 items</span>
+      </div>
+      <ul id="items" class="items"></ul>
+      <p id="empty" class="muted empty" hidden>No items yet. Add your first one above.</p>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <span>Sessions live in memory only: reloading this page signs you out.</span>
+  </footer>
+
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

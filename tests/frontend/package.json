@@ -1,0 +1,12 @@
+{
+  "name": "secure-api-ui-tests",
+  "private": true,
+  "type": "module",
+  "description": "DOM tests for the static UI (run with node --test)",
+  "scripts": {
+    "test": "node --test"
+  },
+  "devDependencies": {
+    "jsdom": "31.3.0"
+  }
+}

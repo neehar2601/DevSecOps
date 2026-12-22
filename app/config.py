@@ -33,6 +33,11 @@ class Settings(BaseSettings):
     cloudwatch_namespace: str = "DevSecOpsDemo"
 
     @property
+    def docs_enabled(self) -> bool:
+        """Interactive API docs (Swagger UI) only in dev and local environments."""
+        return self.environment.lower() in {"dev", "local"}
+
+    @property
     def sqlalchemy_url(self) -> str | URL:
         if self.db_host:
             return URL.create(

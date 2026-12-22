@@ -2,7 +2,7 @@
 
 ![CI/CD](https://github.com/neehar2601/DevSecOps/actions/workflows/ci.yml/badge.svg)
 
-A small FastAPI service whose real purpose is to demonstrate a **secure delivery pipeline**:
+A small FastAPI service, with a built-in web UI, whose real purpose is to demonstrate a **secure delivery pipeline**:
 every change is automatically tested, scanned and gated, and the container image that comes
 out the other end is published through a keyless, least-privilege path and is **signed,
 inventoried (SBOM) and traceable** back to the exact commit that built it.
@@ -34,7 +34,9 @@ The guiding rule for every control in this repository:
 ```
 .
 ├── app/                     FastAPI application (auth, items, metrics, logging)
-├── tests/unit/              Unit tests (JWT edge cases, ownership, metrics, config)
+│   └── static/              Web UI: index.html, app.js, styles.css (no build step)
+├── tests/unit/              Unit tests (JWT edge cases, ownership, metrics, config, UI headers)
+├── tests/frontend/          Browser-side tests for the UI (jsdom, run with node --test)
 ├── docker/Dockerfile        Multi-stage, non-root, patched final image
 ├── docker-compose.yml       Local stack: API, Postgres, Prometheus, Grafana
 ├── monitoring/              Prometheus config and alert rules, Grafana dashboard
@@ -62,6 +64,7 @@ flowchart LR
     s1["gitleaks"]
     s2["ruff"]
     s3["pytest, 80% gate"]
+    s7["Frontend tests"]
     s4["Semgrep and CodeQL"]
     s5["Trivy fs and pip-audit"]
     s6["Checkov and hadolint"]
@@ -94,7 +97,8 @@ continue to publish.
 | Secrets | gitleaks (full history) | any leaked secret |
 | Lint | ruff, including bandit-style rules | any finding or formatting drift |
 | Unit tests | pytest + coverage | coverage below 80% |
-| SAST | Semgrep, CodeQL | any finding |
+| Frontend tests | jsdom behaviour tests, `npm audit` | any failing test, or a High npm advisory |
+| SAST | Semgrep and CodeQL (Python and JavaScript) | any finding |
 | Dependencies | Trivy filesystem scan, pip-audit | fixable HIGH or CRITICAL |
 | IaC and workflows | Checkov | any failed check |
 | Dockerfile | hadolint | warnings and above |
@@ -102,7 +106,7 @@ continue to publish.
 | Inventory | Syft SBOM (SPDX) | n/a (always produced) |
 | Publish (main only) | OIDC login, push to ECR | n/a |
 | Provenance (main only) | cosign sign, SBOM attestation, verify | verification failure |
-| Ephemeral AWS test (main only) | Terraform, EC2, SSM, 22 smoke and hardening checks, OWASP ZAP API scan | any failed check or High ZAP alert; the instance is destroyed either way |
+| Ephemeral AWS test (main only) | Terraform, EC2, SSM, 27 smoke and hardening checks, OWASP ZAP API scan and UI crawl | any failed check or High ZAP alert in either scan; the instance is destroyed either way |
 
 ## 4. Why we chose this design (decision log)
 
@@ -129,6 +133,11 @@ continue to publish.
 | 19 | State stays local inside the single job; an hourly sweeper terminates stale test instances | Apply, test and destroy share one runner, so no state bucket is needed yet; the sweeper covers a runner that dies mid-run | Remote state (S3 with locking) is the better long-term answer |
 | 20 | Every exception is documented in place | `.trivyignore` (reason, expiry), Checkov skips, hadolint ignore: a silent suppression looks the same as a missed finding | A little more writing |
 | 21 | Run an OWASP ZAP API scan from the test instance, gating on High alerts | Attacks the running container with fuzzed requests built from its OpenAPI spec, over the private Docker network, so nothing is exposed | Unauthenticated for now, so protected routes are only probed at the door |
+| 22 | The UI is plain HTML, CSS and JavaScript served by the API container | No Node build, no second image and no extra pipeline stage; the same signed image carries both API and UI | Fewer UI conveniences than a framework |
+| 23 | Content-Security-Policy per route family (API, UI, dev-only docs) | The API keeps `default-src 'none'`; the UI allows only same-origin scripts and styles, with no inline code and no third parties | Three small policies to maintain |
+| 24 | The access token lives in a JavaScript variable only | Nothing for an injected script to read from `localStorage` or cookies later; nothing to leave behind on a shared machine | Reloading the page signs you out |
+| 25 | Swagger UI only in `dev` and `local` | It needs a CDN and inline code, which would weaken the policy; deployed environments do not need it | Use `/openapi.json` or a local run to browse the API |
+| 26 | Test the UI's behaviour, not just its files | jsdom tests load the real `app.js`, drive login, add, edit and delete against a fake API, and prove that hostile content renders as text; a Python test bans dangerous APIs in the code | No real-browser end-to-end test yet |
 
 ## 5. Security controls mapped to threats
 
@@ -144,6 +153,9 @@ continue to publish.
 | Stolen cloud credentials | None exist: short-lived OIDC credentials, role limited to one repo's `main` branch and one ECR repo |
 | Tampered or untrusted image | Immutable tags, signature and SBOM attestation, verification step; cluster-side enforcement still to do |
 | Compromised third-party action | Least-privilege `GITHUB_TOKEN`, SHA pinning, Dependabot |
+| Cross-site scripting through stored content | UI writes server data with `textContent` only; CSP forbids inline and third-party scripts; tests inject `<script>` and `<img onerror>` payloads and a lint test bans `innerHTML` and friends |
+| Stolen session token | Token held in memory only (no `localStorage` or cookies); short expiry; the UI signs out on any 401 |
+| Clickjacking and content sniffing | `frame-ancestors 'none'`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff` on every response |
 | Container breakout and lateral movement | Non-root, read-only filesystem, dropped capabilities, restricted Pod Security, default-deny NetworkPolicy |
 
 ## 6. Evidence: the published image is signed and has an SBOM
@@ -234,15 +246,22 @@ docker compose up --build
 
 | What | Where |
 |---|---|
-| API docs | http://localhost:8000/docs |
+| Web UI (register, sign in, manage items) | http://localhost:8000/ |
+| API docs (dev and local only) | http://localhost:8000/docs |
 | Prometheus (alerts at `/alerts`) | http://localhost:9090 |
 | Grafana, dashboard "Secure API - Service & Security" | http://localhost:3000 (user `admin`, password from `GRAFANA_PASSWORD`, default `change-me-locally`) |
+
+### The web UI
+A single page served by the API: create an account or sign in, add, edit and delete items, and see
+live API and database status in the header. It supports light and dark mode and works on phones.
+Sessions are deliberately kept in memory only, so reloading the page signs you out.
 
 Tests and lint:
 
 ```bash
 pip install -r requirements-lock.txt -r requirements-dev.txt
 pytest --cov=app --cov-fail-under=80
+(cd tests/frontend && npm ci --ignore-scripts && npm test)
 ruff check . && ruff format --check .
 ```
 
@@ -288,6 +307,7 @@ Honest list of what is **not** done yet:
 - The ZAP scan is unauthenticated (protected routes answer 401) and uses the floating `zaproxy:stable` tag; authenticated scanning, a pinned ZAP digest and exporting the HTML report (for example to S3) are follow-ups. No separate integration test suite yet.
 - The "tests passed" attestation on the image digest is not built: ECR immutable tags reject appending a second attestation to the same digest, so it needs OCI referrers or GitHub's attestation store instead.
 - No EKS deployment yet; the next step is promoting the tested digest to the cluster.
+- The UI is tested in jsdom, not a real browser: a Playwright end-to-end test and an automated accessibility check are still to do. ZAP scans the UI unauthenticated, so the signed-in screens are not crawled.
 - Nothing in a cluster verifies signatures yet (planned: Kyverno).
 - Terraform state is local. The ephemeral stage keeps it inside one job (an hourly sweeper covers orphans); the persistent stack should move to an S3 backend with locking, with `terraform plan` on pull requests.
 - Pre-commit hooks (gitleaks, ruff, hadolint) are designed but not yet committed.

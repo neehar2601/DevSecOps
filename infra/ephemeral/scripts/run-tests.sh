@@ -62,9 +62,17 @@ J='content-type: application/json'
 echo "== health"
 expect "GET /health returns 200" 200 "$(code "$B/health")"
 expect "GET /ready returns 200 (database reachable)" 200 "$(code "$B/ready")"
-HDRS="$(curl -sI "$B/health")"
+HDRS="$(curl -s -D - -o /dev/null "$B/health")"
 has "security header X-Content-Type-Options: nosniff" "$HDRS" "x-content-type-options: nosniff"
 has "security header X-Frame-Options: DENY" "$HDRS" "x-frame-options: DENY"
+
+echo "== frontend"
+UI_HDRS="$(curl -s -D - -o /dev/null "$B/")"
+expect "GET / serves the UI (200)" 200 "$(code "$B/")"
+has "UI is served as HTML" "$UI_HDRS" "content-type: text/html"
+has "UI policy allows only same-origin scripts" "$UI_HDRS" "script-src 'self'"
+expect "static JavaScript is served (200)" 200 "$(code "$B/static/app.js")"
+expect "interactive API docs are disabled outside dev (404)" 404 "$(code "$B/docs")"
 
 echo "== authentication and authorisation"
 U1="user$RANDOM"; P1="$(openssl rand -hex 12)"
@@ -103,23 +111,30 @@ else
   pass "container cannot reach the instance metadata service"
 fi
 
-echo "== DAST: OWASP ZAP API scan (unauthenticated)"
+echo "== DAST: OWASP ZAP (unauthenticated): API scan, then a crawl of the UI"
 # Pin this to an image digest once you have chosen a version (a floating tag can change).
 ZAP_IMAGE="${ZAP_IMAGE:-ghcr.io/zaproxy/zaproxy:stable}"
 mkdir -p /tmp/zap && chmod 777 /tmp/zap
+zap_high() { # zap_high <report.json> <label>: print alerts, echo the High count
+  echo "ZAP alerts for $2 (risk and name):" >&2
+  jq -r '(.site // [])[].alerts[]? | "  [\(.riskdesc)] \(.name) (\(.instances | length) instance(s))"' "$1" >&2
+  jq '[(.site // [])[].alerts[]? | select((.riskcode | tonumber) >= 3)] | length' "$1"
+}
 if docker pull -q "$ZAP_IMAGE" >/dev/null 2>&1; then
   docker run --rm --network app-net -v /tmp/zap:/zap/wrk:rw "$ZAP_IMAGE" \
-    zap-api-scan.py -t http://api:8000/openapi.json -f openapi -J zap.json -r zap.html -I \
-    >/tmp/zap/console.log 2>&1 || true
-  if [ -s /tmp/zap/zap.json ]; then
-    HIGH="$(jq '[(.site // [])[].alerts[]? | select((.riskcode | tonumber) >= 3)] | length' /tmp/zap/zap.json)"
-    echo "ZAP alerts (risk and name):"
-    jq -r '(.site // [])[].alerts[]? | "  [\(.riskdesc)] \(.name) (\(.instances | length) instance(s))"' /tmp/zap/zap.json
-    expect "ZAP found no High-risk alerts" 0 "$HIGH"
-  else
-    fail "ZAP produced no report"
-    tail -n 30 /tmp/zap/console.log
-  fi
+    zap-api-scan.py -t http://api:8000/openapi.json -f openapi -J zap-api.json -r zap-api.html -I \
+    >/tmp/zap/console-api.log 2>&1 || true
+  docker run --rm --network app-net -v /tmp/zap:/zap/wrk:rw "$ZAP_IMAGE" \
+    zap-baseline.py -t http://api:8000/ -J zap-ui.json -r zap-ui.html -m 1 -I \
+    >/tmp/zap/console-ui.log 2>&1 || true
+  for scan in api ui; do
+    if [ -s "/tmp/zap/zap-$scan.json" ]; then
+      expect "ZAP ($scan) found no High-risk alerts" 0 "$(zap_high "/tmp/zap/zap-$scan.json" "$scan")"
+    else
+      fail "ZAP ($scan) produced no report"
+      tail -n 30 "/tmp/zap/console-$scan.log"
+    fi
+  done
 else
   fail "ZAP image could not be pulled"
 fi
